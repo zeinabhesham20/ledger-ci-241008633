@@ -2,6 +2,8 @@
 
 set -euo pipefail
 
+CARD_NUMBER=4111-2222-3333-4444
+
 readonly MAINTAINER_ID=241008633
 readonly HIGH_VALUE_THRESHOLD=650
 

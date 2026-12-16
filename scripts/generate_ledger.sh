@@ -1,106 +1,91 @@
 #!/usr/bin/env bash
-
-set -euo pipefail
-
-readonly MAINTAINER_ID=241008633
-readonly HIGH_VALUE_THRESHOLD=650
-
-target_dir=${1:-batches}
-
-if [[ ! -d "$target_dir" ]]; then
-    printf 'Error: target directory does not exist: %s\n' "$target_dir" >&2
+ID=241008633
+LIMIT=650
+folder=$1
+if [ -z "$folder" ]; then
+    folder=batches
+fi
+if [ ! -d "$folder" ]; then
+    echo "Directory not found" >&2
     exit 1
 fi
-
-shopt -s nullglob
-csv_files=("$target_dir"/*.csv)
-if ((${#csv_files[@]} == 0)); then
-    printf 'Error: no CSV files found in: %s\n' "$target_dir" >&2
-    exit 1
-fi
-
-declare -A category_transactions=()
-declare -A category_approved=()
-declare -A category_issues=()
-total_transactions=0
-approved_volume=0
+total=0
+volume=0
 issues=0
-high_value_transactions=0
-processed_files=0
+high=0
+found=0
+declare -A count approved problems
 
-for file in "${csv_files[@]}"; do
-    [[ -f "$file" ]] || continue
-    processed_files=$((processed_files + 1))
-    row_number=0
-
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        row_number=$((row_number + 1))
-        commas=${line//[^,]/}
-        if ((${#commas} != 3)); then
-            printf 'Error: %s:%d: expected exactly four columns\n' "$file" "$row_number" >&2
+for file in "$folder"/*.csv; do
+    if [ ! -f "$file" ]; then
+        continue
+    fi
+    if [ ! -s "$file" ]; then
+        echo "Empty CSV file: $file" >&2
+        exit 1
+    fi
+    found=1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            *,*,*,*,*) echo "Extra columns" >&2; exit 1 ;;
+            *,*,*,*) ;;
+            *) echo "Missing columns" >&2; exit 1 ;;
+        esac
+        IFS=, read -r id category status amount <<< "$line"
+        if [ -z "$id" ] || [ -z "$category" ]; then
+            echo "Missing data" >&2
             exit 1
         fi
-
-        IFS=, read -r tx_id category status amount extra <<< "$line"
-        if [[ -z "$tx_id" || -z "$category" || -n "$extra" ||
-            ! "$status" =~ ^(APPROVED|DECLINED|FLAGGED)$ ||
-            ! "$amount" =~ ^[0-9]+$ ]]; then
-            printf 'Error: %s:%d: invalid transaction row\n' "$file" "$row_number" >&2
+        if [ "$status" != APPROVED ] && [ "$status" != FLAGGED ] && [ "$status" != DECLINED ]; then
+            echo "Invalid status" >&2
             exit 1
         fi
-
-        normalized_amount=$amount
-        while [[ ${#normalized_amount} -gt 1 && ${normalized_amount:0:1} == 0 ]]; do
-            normalized_amount=${normalized_amount:1}
-        done
-        if [[ "$normalized_amount" == 0 ]]; then
-            printf 'Error: %s:%d: amount must be positive\n' "$file" "$row_number" >&2
+        if [[ -z "$amount" || "$amount" == *[!0-9]* ]]; then
+            echo "Invalid amount" >&2
             exit 1
         fi
-        amount_value=$((10#$amount))
-
-        total_transactions=$((total_transactions + 1))
-        category_transactions["$category"]=$((${category_transactions["$category"]:-0} + 1))
-        category_approved["$category"]=${category_approved["$category"]:-0}
-        category_issues["$category"]=${category_issues["$category"]:-0}
-
-        if [[ "$status" == APPROVED ]]; then
-            approved_volume=$((approved_volume + amount_value))
-            category_approved["$category"]=$((${category_approved["$category"]} + amount_value))
+        amount=$((10#$amount))
+        if [ "$amount" -le 0 ]; then
+            echo "Amount must be positive" >&2
+            exit 1
+        fi
+        total=$((total + 1))
+        count["$category"]=$((count["$category"] + 1))
+        if [ "$status" = APPROVED ]; then
+            volume=$((volume + amount))
+            approved["$category"]=$((approved["$category"] + amount))
         else
             issues=$((issues + 1))
-            category_issues["$category"]=$((${category_issues["$category"]} + 1))
+            problems["$category"]=$((problems["$category"] + 1))
         fi
-
-        if ((amount_value > HIGH_VALUE_THRESHOLD)); then
-            high_value_transactions=$((high_value_transactions + 1))
+        if [ "$amount" -gt "$LIMIT" ]; then
+            high=$((high + 1))
         fi
     done < "$file"
 done
 
-if ((processed_files == 0)); then
-    printf 'Error: no CSV files found in: %s\n' "$target_dir" >&2
+if [ "$found" -eq 0 ]; then
+    echo "No CSV files found" >&2
     exit 1
 fi
 
-printf '# Payment Ledger Audit Report\n'
-printf '%s\n' "-Maintainer ID: $MAINTAINER_ID"
-printf '%s\n' "-Total Transactions: $total_transactions"
-printf '%s\n' "-Approved Volume: \$$approved_volume"
-printf '%s\n' "-Flagged or Declined: $issues"
-printf '%s\n' "-High-Value Transactions (>$HIGH_VALUE_THRESHOLD): $high_value_transactions"
-printf '\n## Breakdown by Category\n'
+echo "# Payment Ledger Audit Report"
+echo "-Maintainer ID: $ID"
+echo "-Total Transactions: $total"
+echo "-Approved Volume: \$$volume"
+echo "-Flagged or Declined: $issues"
+echo "-High-Value Transactions (>$LIMIT): $high"
+echo ""
+echo "## Breakdown by Category"
 
-mapfile -t sorted_categories < <(printf '%s\n' "${!category_transactions[@]}" | LC_ALL=C sort)
-for category in "${sorted_categories[@]}"; do
-    category_status=CLEAR
-    if ((${category_issues["$category"]} > 0)); then
-        category_status=REVIEW
+for category in "${!count[@]}"; do
+    echo "$category"
+done | sort | while IFS= read -r category; do
+    money=${approved["$category"]:-0}
+    issue=${problems["$category"]:-0}
+    result=CLEAR
+    if [ "$issue" -gt 0 ]; then
+        result=REVIEW
     fi
-    printf -- '-%s: %s transactions ($%s approved, %s issues) [%s]\n' \
-        "$category" \
-        "${category_transactions["$category"]}" \
-        "${category_approved["$category"]}" \
-        "${category_issues["$category"]}" \
-        "$category_status"
+    echo "-$category: ${count["$category"]} transactions (\$$money approved, $issue issues) [$result]"
 done
